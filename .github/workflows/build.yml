@@ -35,6 +35,7 @@ jobs:
           fi
           if [ "$latest" != "$pinned" ]; then
             sed -i "s/^ARG QWDTT_VERSION=.*/ARG QWDTT_VERSION=$latest/" Dockerfile
+            git add Dockerfile
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git commit -m "Dockerfile: pin client $latest"
