@@ -155,6 +155,69 @@ docker run -d --name qwdtt-socks -p 1080:1080 -p 8081:8080 \
   qwdtt-socks -mode socks -socks 0.0.0.0:1080
 ```
 
+## VK session cookie (`QWDTT_VK_COOKIE`)
+
+С v1.4.0 VK не пускает в звонки анонимно: оба пути входа отвечают
+`Call requires auth: anonymous calls are disabled` (`error_code` 960 на VK Calls,
+9005 на legacy-пути), новые хеши не помогают. С cookie клиент входит в call как
+залогиненный аккаунт, и без cookie tunnel не стартует — клиент завершается с
+`QWDTT_CALL_LOGIN_REQUIRED`.
+
+Значение — строка заголовка `Cookie`, как браузер отправляет её на `login.vk.ru`:
+
+```
+QWDTT_VK_COOKIE="remixsid=<значение>; p=<значение>"
+```
+
+Нужны оба cookie: `remixsid` (домен `.vk.ru`) и `p`, который ставит именно
+`login.vk.ru`. Только `remixsid` VK отвергает. Переменная читается только из
+окружения — на командную строку cookie не передаётся.
+
+**Как получить**
+
+1. залогиниться в браузере на VK;
+2. открыть `https://login.vk.ru/?act=web_token` в адресной строке нельзя: GET без
+   `Origin`/`Referer` отвечает `{"error_info":"wrong origin"}`. Запрос нужно отправлять
+   с страницы vk.ru, где `Origin` уже `https://vk.ru`. Из DevTools → Console на
+   залогиненной странице:
+
+   ```js
+   fetch('https://login.vk.ru/?act=web_token', {
+     method: 'POST',
+     credentials: 'include',
+     body: 'version=1&app_id=6287487'
+   }).then(r => r.json()).then(console.log)
+   ```
+
+   Ответ с `access_token` означает, что сессия живая, и заодно ставит cookie `p`;
+3. DevTools → Network → этот запрос → Request Headers → строка `Cookie:` → копировать
+   целиком. Альтернатива: DevTools → Application → Cookies → домены `vk.ru`
+   (`remixsid`) и `login.vk.ru` (`p`), затем собрать `remixsid=<X>; p=<Y>`. Оба HttpOnly,
+   через `document.cookie` их не видно; `p` появляется только после обращения к
+   `login.vk.ru`.
+
+**Где хранить**
+
+В `.env` (файл не коммитится), одной строкой. Значение содержит `; ` — в `.env` его
+лучше писать в кавычках. В `docker-compose.yml` проброс уже есть:
+`QWDTT_VK_COOKIE: ${QWDTT_VK_COOKIE:-}`. Это живая сессия аккаунта: не коммитить, не
+светить в логах и уведомлениях.
+
+**Проверка**
+
+```sh
+printf '%s' "$QWDTT_VK_COOKIE" | docker exec -i qwdtt-socks /qwdtt-client -vk-session check
+```
+
+`-vk-session check` читает cookie из stdin, поэтому передавать нужно только значение,
+без префикса `QWDTT_VK_COOKIE=`. Ответ — `{"active":true}`. Cookie, который VK
+отвергает (`"error_info":"unauthorized"`), останавливает tunnel с
+`QWDTT_VK_LOGIN_REJECTED` вместо бесконечных повторов.
+
+С cookie число worker'ов на hash может быть любым до 18 — каждый worker это сессия
+одного аккаунта, VK даёт около 20 на call; правило «кратно 9» не действует, дефолт
+остаётся 9.
+
 ## Авторизация SOCKS5
 
 Если заданы `QWDTT_SOCKS_USER` и `QWDTT_SOCKS_PASS`, statusd включает клиентский флаг

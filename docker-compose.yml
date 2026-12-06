@@ -29,6 +29,11 @@ services:
       # SOCKS5 auth is reused if set. Set it in .env, e.g. HTTP_PROXY_PORT=1081.
       HTTP_PROXY_PORT: ${HTTP_PROXY_PORT:-8082}
       # SOCKS_UPSTREAM: 127.0.0.1:1080
+      # VK session cookie for the logged-in join path (client v1.4.0). It is read
+      # only from the environment, never from the command line. Format: the Cookie
+      # header a logged-in browser sends to login.vk.ru, e.g. "remixsid=...; p=...".
+      # Both cookies are required. Value comes from .env (not committed).
+      QWDTT_VK_COOKIE: ${QWDTT_VK_COOKIE:-}
       # Main settings can be passed via environment instead of config.json.
       # The generated config is used only when the config file does not exist.
       # QWDTT_PEER: host:56000
