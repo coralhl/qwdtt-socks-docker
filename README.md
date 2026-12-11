@@ -246,6 +246,157 @@ printf '%s' "$QWDTT_VK_COOKIE" | docker exec -i qwdtt-socks /qwdtt-client -vk-se
 Для teams кэш TURN-кред — файл (`-teams-cache`): он пишется в тот же каталог через temp +
 rename, каталог должен существовать. Без монтирования кэш теряется при пересоздании контейнера.
 
+### Примеры комбинаций
+
+Плейсхолдеры во всех примерах: peer `host:56000`, hashes `hash1,hash2`, password `secret`,
+cookie `remixsid=<X>; p=<Y>`. Реальные значения держатся в `.env`, он не коммитится.
+Строки `ARGS` ниже — аргументы, которые statusd передаёт клиенту.
+
+Каталог под кэш нужен для teams; в compose он монтируется, путь в `.env` — внутренний путь
+контейнера:
+
+```yaml
+volumes:
+  - ./config.json:/config/qwdtt.json:ro
+  - ./teams-cache:/work/cache      # должен существовать и быть writable для 65534
+environment:
+  QWDTT_VK_AUTH: ${QWDTT_VK_AUTH:-}
+  QWDTT_TEAMS_CACHE: ${QWDTT_TEAMS_CACHE:-}
+  QWDTT_VK_COOKIE: ${QWDTT_VK_COOKIE:-}
+```
+
+**teams** (кэш, вход в VK не нужен)
+
+```
+# .env
+QWDTT_PEER=host:56000
+QWDTT_PASSWORD=secret
+QWDTT_VK_AUTH=teams
+QWDTT_TEAMS_CACHE=/work/cache/teams.json
+```
+
+Эквивалент через `config.json` (hashes в этом режиме не участвуют; полей для cookie и
+пути кэша в config-файле нет):
+
+```json
+{
+  "peer": "host:56000",
+  "password": "secret"
+}
+```
+
+Что статус выводит при полной комбинации:
+
+```
+statusd: vk auth mode: teams
+statusd: mode teams uses: QWDTT_PASSWORD=set QWDTT_PEER=host:56000 QWDTT_TEAMS_CACHE=/work/cache/teams.json
+ARGS: -config /config/qwdtt.json -vk-auth teams -teams-cache /work/cache/teams.json
+```
+
+`vk_missing` пустой. Неполная комбинация: без `QWDTT_TEAMS_CACHE` →
+`vk_missing: ["QWDTT_TEAMS_CACHE"]`; если путь задан, но каталога нет →
+`vk_missing: ["QWDTT_TEAMS_CACHE (directory /work/cache does not exist)"]`. Клиент в обоих
+случаях не запускается. Если в teams-режиме задан `QWDTT_HASHES`, в логе пишется
+`QWDTT_HASHES is ignored in teams mode`.
+
+**account** (alias `auth`; нужен cookie)
+
+```
+# .env
+QWDTT_PEER=host:56000
+QWDTT_HASHES=hash1,hash2
+QWDTT_PASSWORD=secret
+QWDTT_VK_AUTH=account
+QWDTT_VK_COOKIE="remixsid=<X>; p=<Y>"
+```
+
+Эквивалент через `config.json`, cookie остаётся в окружении:
+
+```json
+{
+  "peer": "host:56000",
+  "hashes": ["hash1", "hash2"],
+  "password": "secret",
+  "vk_auth": "account"
+}
+```
+
+Полная комбинация:
+
+```
+statusd: mode account uses: QWDTT_HASHES=hash1,hash2 QWDTT_PASSWORD=set QWDTT_PEER=host:56000 QWDTT_VK_COOKIE=set
+ARGS: -config /config/qwdtt.json -vk-auth account
+```
+
+Неполная: без cookie → `vk_missing: ["QWDTT_VK_COOKIE"]`; без hashes и без cookie →
+`vk_missing: ["QWDTT_HASHES", "QWDTT_VK_COOKIE"]`. Значения секретов не печатаются,
+`password` и cookie показываются как `set`.
+
+**anonymous** (только hashes)
+
+```
+# .env
+QWDTT_PEER=host:56000
+QWDTT_HASHES=hash1,hash2
+QWDTT_PASSWORD=secret
+QWDTT_VK_AUTH=anonymous
+```
+
+Эквивалент через `config.json`:
+
+```json
+{
+  "peer": "host:56000",
+  "hashes": ["hash1", "hash2"],
+  "password": "secret",
+  "vk_auth": "anonymous"
+}
+```
+
+Полная комбинация:
+
+```
+statusd: mode anonymous uses: QWDTT_HASHES=hash1,hash2 QWDTT_PASSWORD=set QWDTT_PEER=host:56000
+ARGS: -config /config/qwdtt.json -vk-auth anonymous
+```
+
+Неполная: без hashes → `vk_missing: ["QWDTT_HASHES"]`. Здесь проверка опций проходит, но
+с v1.4.0 VK отвергает анонимный вход (`error_code` 960/9005), и это не повторная попытка:
+группа завершается с `QWDTT_CALL_LOGIN_REQUIRED`. Практический выбор — `teams` или `account`
+с cookie.
+
+**config.json существует и режим задан в окружении**
+
+```json
+// config.json
+{
+  "peer": "host:56000",
+  "hashes": ["hash1", "hash2"],
+  "password": "secret",
+  "vk_auth": "account"
+}
+```
+
+```
+# .env
+QWDTT_VK_AUTH=teams
+QWDTT_TEAMS_CACHE=/work/cache/teams.json
+```
+
+Применяется режим `teams` (окружение перебивает `vk_auth` из файла), значения `peer` и
+`password` берутся из config-файла:
+
+```
+statusd: mode teams uses: QWDTT_PASSWORD=set QWDTT_PEER=host:56000 QWDTT_TEAMS_CACHE=/work/cache/teams.json
+ARGS: -config /config/qwdtt.json -vk-auth teams -teams-cache /work/cache/teams.json
+```
+
+hashes в списке нет, потому что teams их не использует. Если `QWDTT_VK_AUTH` не задавать,
+режим берётся из config-файла (`account`), и тогда статус сообщает недостающий cookie:
+`vk_missing: ["QWDTT_VK_COOKIE"]`. С cookie в окружении клиент стартует без флага `-vk-auth`
+(режим пришёл из файла), а страница показывает `logged-in session`, то есть строку, которую
+печатает клиент.
+
 ## Авторизация SOCKS5
 
 Если заданы `QWDTT_SOCKS_USER` и `QWDTT_SOCKS_PASS`, statusd включает клиентский флаг
