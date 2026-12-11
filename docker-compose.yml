@@ -34,6 +34,17 @@ services:
       # header a logged-in browser sends to login.vk.ru, e.g. "remixsid=...; p=...".
       # Both cookies are required. Value comes from .env (not committed).
       QWDTT_VK_COOKIE: ${QWDTT_VK_COOKIE:-}
+      # VK authorization mode: teams (a VK Teams guest, no VK login), account, or
+      # anonymous; "auth" is an alias for "account". Required options per mode:
+      # teams -> QWDTT_TEAMS_CACHE, account -> QWDTT_HASHES + QWDTT_VK_COOKIE,
+      # anonymous -> QWDTT_HASHES. statusd does not start the client when an option of
+      # the selected mode is empty: it prints and shows what is missing.
+      # Values that config.json can carry still come from config.json first.
+      QWDTT_VK_AUTH: ${QWDTT_VK_AUTH:-}
+      # File for the cached VK Teams TURN credentials (teams mode only). The directory
+      # must exist and be writable by 65534; without a mount the cache is lost when the
+      # container is recreated.
+      QWDTT_TEAMS_CACHE: ${QWDTT_TEAMS_CACHE:-}
       # Main settings can be passed via environment instead of config.json.
       # The generated config is used only when the config file does not exist.
       # QWDTT_PEER: host:56000

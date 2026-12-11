@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,18 +29,21 @@ var clientVersion = "unknown"
 const repoURL = "https://github.com/code2fingers/qwdtt-openwrt"
 
 type statusInfo struct {
-	ClientVersion string    `json:"client_version"`
-	Mode          string    `json:"mode"`
-	Peer          string    `json:"peer"`
-	Workers       int       `json:"workers"`
-	LastError     string    `json:"last_error"`
-	ProxyUp       bool      `json:"proxy_up"`
-	HTTPProxy     string    `json:"http_proxy"`
-	Running       bool      `json:"running"`
-	Paused        bool      `json:"paused"`
-	ExitCode      int       `json:"exit_code"`
-	StartedAt     time.Time `json:"started_at"`
-	FirstReady    time.Time `json:"first_ready"`
+	ClientVersion string            `json:"client_version"`
+	Mode          string            `json:"mode"`
+	Peer          string            `json:"peer"`
+	Workers       int               `json:"workers"`
+	LastError     string            `json:"last_error"`
+	ProxyUp       bool              `json:"proxy_up"`
+	HTTPProxy     string            `json:"http_proxy"`
+	Running       bool              `json:"running"`
+	Paused        bool              `json:"paused"`
+	ExitCode      int               `json:"exit_code"`
+	StartedAt     time.Time         `json:"started_at"`
+	FirstReady    time.Time         `json:"first_ready"`
+	VKAuth        string            `json:"vk_auth"`
+	VKOptions     map[string]string `json:"vk_options"`
+	VKMissing     []string          `json:"vk_missing"`
 }
 
 var (
@@ -254,6 +258,7 @@ var patterns = []struct {
 	apply func(m []string)
 }{
 	{regexp.MustCompile(`\[CLIENT\] Mode: (\w+)`), func(m []string) { status.Mode = m[1] }},
+	{regexp.MustCompile(`\[CLIENT\] VK auth mode: (.*)`), func(m []string) { status.VKAuth = m[1] }},
 	{regexp.MustCompile(`Listening: .* \| Peer: (.*)`), func(m []string) { status.Peer = m[1] }},
 	{regexp.MustCompile(`\[DISP\] Worker #\d+ registered \(total: (\d+)\)`), func(m []string) {
 		fmt.Sscanf(m[1], "%d", &status.Workers)
@@ -352,12 +357,23 @@ func startClient() {
 	}()
 }
 
+// refreshVKStatus recomputes the mode, the applied options and what is missing for the
+// mode. Call with mu held.
+func refreshVKStatus() {
+	mode, opts, missing := vkCheck(effectiveConfig())
+	status.VKAuth, status.VKOptions, status.VKMissing = mode, opts, missing
+}
+
 func control(action string) string {
 	mu.Lock()
 	defer mu.Unlock()
 	if action == "start" {
 		if status.Running {
 			return "already running"
+		}
+		refreshVKStatus()
+		if len(status.VKMissing) > 0 {
+			return "missing options for mode " + status.VKAuth + ": " + strings.Join(status.VKMissing, ", ")
 		}
 		go startClient()
 		return "started"
@@ -379,6 +395,152 @@ func control(action string) string {
 		return "stop requested"
 	}
 	return "unknown action"
+}
+
+// VK authorization modes, matching the values of the client's -vk-auth.
+const (
+	vkAuthAccount   = "account"
+	vkAuthAnonymous = "anonymous"
+	vkAuthTeams     = "teams"
+)
+
+// Secrets are never printed: only their presence is reported.
+var secretOptions = map[string]bool{"QWDTT_PASSWORD": true, "QWDTT_VK_COOKIE": true}
+
+// cfgKeyFor maps an environment option to the config-file field for the same thing.
+var cfgKeyFor = map[string]string{
+	"QWDTT_PEER":     "peer",
+	"QWDTT_PASSWORD": "password",
+	"QWDTT_HASHES":   "hashes",
+}
+
+// vkMode resolves the mode. QWDTT_VK_AUTH is the switch and wins over the config file,
+// because the point of the variable is to change the mode without editing config.json.
+// Without the variable the config file value is used, then the client default
+// (anonymous). "auth" is accepted as an alias for "account".
+func vkMode(cfg map[string]any) string {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("QWDTT_VK_AUTH")))
+	if mode == "auth" {
+		mode = vkAuthAccount
+	}
+	if mode == "" && cfg != nil {
+		if v, ok := cfg["vk_auth"].(string); ok {
+			mode = strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	if mode == "" {
+		mode = vkAuthAnonymous
+	}
+	switch mode {
+	case vkAuthTeams, vkAuthAnonymous:
+		return mode
+	}
+	return vkAuthAccount // the client maps any other value to account
+}
+
+// vkRequired lists what a mode cannot run without. peer and password are needed in
+// every mode and are checked separately from these.
+func vkRequired(mode string) []string {
+	switch mode {
+	case vkAuthTeams:
+		// A teams run creates its own call: hashes and the cookie are not used.
+		return []string{"QWDTT_TEAMS_CACHE"}
+	case vkAuthAccount:
+		return []string{"QWDTT_HASHES", "QWDTT_VK_COOKIE"}
+	}
+	return []string{"QWDTT_HASHES"}
+}
+
+// optionValue resolves one option. For values the config file can carry, an existing
+// config file wins; otherwise the environment is used. Cookie and the teams cache file
+// have no config-file field, so they come from the environment only.
+func optionValue(name, cfgKey string, cfg map[string]any) string {
+	if cfgKey != "" && cfg != nil {
+		switch v := cfg[cfgKey].(type) {
+		case string:
+			if strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		case []string:
+			if len(v) > 0 {
+				return strings.Join(v, ",")
+			}
+		case []interface{}:
+			var out []string
+			for _, item := range v {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					out = append(out, s)
+				}
+			}
+			if len(out) > 0 {
+				return strings.Join(out, ",")
+			}
+		}
+	}
+	return strings.TrimSpace(os.Getenv(name))
+}
+
+// vkCheck reports the mode, the options the client will use, and which options are
+// missing for that mode. Secret values are replaced with "set".
+func vkCheck(cfg map[string]any) (string, map[string]string, []string) {
+	mode := vkMode(cfg)
+	names := append([]string{"QWDTT_PEER", "QWDTT_PASSWORD"}, vkRequired(mode)...)
+	opts := map[string]string{}
+	var missing []string
+	for _, name := range names {
+		v := optionValue(name, cfgKeyFor[name], cfg)
+		if v == "" {
+			missing = append(missing, name)
+			continue
+		}
+		if secretOptions[name] {
+			opts[name] = "set"
+		} else {
+			opts[name] = v
+		}
+	}
+	if mode == vkAuthTeams {
+		if p := os.Getenv("QWDTT_TEAMS_CACHE"); p != "" {
+			dir := filepath.Dir(p)
+			if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+				missing = append(missing, fmt.Sprintf("QWDTT_TEAMS_CACHE (directory %s does not exist)", dir))
+			}
+		}
+	}
+	return mode, opts, missing
+}
+
+// vkFlags passes the mode and the cache file to the client. Only what the environment
+// sets is passed, so the client's own defaults stay untouched.
+func vkFlags(mode string) []string {
+	var out []string
+	if os.Getenv("QWDTT_VK_AUTH") != "" {
+		out = append(out, "-vk-auth", mode)
+	}
+	if p := os.Getenv("QWDTT_TEAMS_CACHE"); p != "" && mode == vkAuthTeams {
+		out = append(out, "-teams-cache", p)
+	}
+	return out
+}
+
+// effectiveConfig returns the config the client will read: an existing config file,
+// otherwise what envConfig would build from the environment.
+func effectiveConfig() map[string]any {
+	for i, a := range args {
+		if a != "-config" || i+1 >= len(args) {
+			continue
+		}
+		raw, err := os.ReadFile(args[i+1])
+		if err != nil {
+			return envConfig()
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return envConfig()
+		}
+		return cfg
+	}
+	return envConfig()
 }
 
 // envConfig builds a client config from QWDTT_* environment variables.
@@ -471,6 +633,39 @@ func main() {
 		fmt.Printf("statusd: SOCKS5 auth enabled for user %q\n", u)
 	}
 
+	// VK authorization mode: QWDTT_VK_AUTH (account/anonymous/teams) plus the options
+	// each mode needs. A mode with missing options is reported instead of starting the
+	// client with empty values.
+	mode, opts, missing := vkCheck(effectiveConfig())
+	args = append(args, vkFlags(mode)...)
+	fmt.Printf("statusd: vk auth mode: %s\n", mode)
+	if mode == vkAuthTeams {
+		for _, name := range []string{"QWDTT_HASHES", "QWDTT_VK_COOKIE"} {
+			if os.Getenv(name) != "" {
+				fmt.Printf("statusd: %s is ignored in teams mode\n", name)
+			}
+		}
+	}
+	if len(missing) > 0 {
+		// handleLine so the message also reaches /api/log and the log block on the page.
+		handleLine(fmt.Sprintf("statusd: mode %s is missing options: %s", mode, strings.Join(missing, ", ")))
+	} else {
+		names := make([]string, 0, len(opts))
+		for name := range opts {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		parts := make([]string, 0, len(names))
+		for _, name := range names {
+			parts = append(parts, name+"="+opts[name])
+		}
+		fmt.Printf("statusd: mode %s uses: %s\n", mode, strings.Join(parts, " "))
+	}
+
+	mu.Lock()
+	status.VKAuth, status.VKOptions, status.VKMissing = mode, opts, missing
+	mu.Unlock()
+
 	// Forward stdin lines to the client (PAUSE/RESUME/STOP).
 	go func() {
 		sc := bufio.NewScanner(os.Stdin)
@@ -535,7 +730,14 @@ func main() {
 	go startHTTPProxy()
 
 	fmt.Printf("statusd: serving on :%s\n", port)
-	startClient()
+	mu.Lock()
+	blocked := len(status.VKMissing) > 0
+	mu.Unlock()
+	if blocked {
+		fmt.Println("statusd: client not started, fix the options listed above")
+	} else {
+		startClient()
+	}
 
 	<-sig
 	mu.Lock()
@@ -574,6 +776,9 @@ async function refresh(){
     '<br><span class=k>proxy:</span> '+(r.proxy_up?'<span class=v>up</span>':'down')+
     ' <span class=k>workers:</span> '+r.workers+
     '<br><span class=k>http proxy:</span> '+(r.http_proxy||'-')+
+    '<br><span class=k>vk auth:</span> '+(r.vk_auth||'-')+
+    '<br><span class=k>options:</span> '+(r.vk_options ? Object.entries(r.vk_options).map(e => e[0]+'='+e[1]).join(' ') : '-')+
+    '<br><span class=k>missing:</span> '+(r.vk_missing && r.vk_missing.length ? '<span class=bad>'+r.vk_missing.join(', ')+'</span>' : '-')+
     '<br><span class=k>connected since:</span> '+(r.first_ready||'-')+
     '<br><span class=k>last error:</span> '+(r.last_error||'-')+'</p>';
   const l=await fetch('/api/log').then(r=>r.text());
